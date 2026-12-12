@@ -4,6 +4,10 @@ import sim._
 import spinal.sim._
 
 import spinal.tester.{SpinalAnyFunSuite, SpinalSimTester}
+import java.util.concurrent.{CyclicBarrier, TimeUnit}
+import scala.concurrent.{Await, Future, blocking}
+import scala.concurrent.ExecutionContext.Implicits.global
+import scala.concurrent.duration._
 
 object SpinalSimAccessSubComponents {
   class SubSub extends Component {
@@ -45,6 +49,46 @@ object SpinalSimAccessSubComponents {
 }
 
 class SpinalSimAccessSubComponents extends SpinalAnyFunSuite {
+  test("verilator_public signals in independent instances of an exported design") {
+    class WideDut extends Component {
+      val write = in Bool()
+      val data = in Bits(65 bits)
+      val address = in UInt(2 bits)
+      val value = RegNextWhen(data, write).setName("wide__value").addTag(Verilator.public)
+      val mem = Mem(Bits(65 bits), 4).addTag(Verilator.public)
+      mem.write(address, data, write)
+      val valueOut, memOut = out Bits(65 bits)
+      valueOut := value
+      memOut := mem.readAsync(address)
+    }
+
+    val report = SpinalConfig(targetDirectory = "simWorkspace/public-export").generateVerilog(new WideDut)
+    val compiled = SimConfig.withVerilator.withCoverage.compile(report)
+    val barrier = new CyclicBarrier(2)
+    val runs = (0 until 2).map { index =>
+      Future(blocking {
+        compiled.doSim(s"instance_$index") { dut =>
+          val value = (BigInt(1) << 64) + index
+          dut.clockDomain.fallingEdge()
+          dut.write #= false
+          dut.address #= 2
+          sleep(1)
+          dut.value #= value
+          dut.mem.setBigInt(2, value + 7)
+          sleep(1)
+          barrier.await(30, TimeUnit.SECONDS)
+          assert(dut.value.toBigInt == value)
+          assert(dut.mem.getBigInt(2) == value + 7)
+          dut.clockDomain.risingEdge()
+          sleep(1)
+          assert(dut.valueOut.toBigInt == value)
+          assert(dut.memOut.toBigInt == value + 7)
+        }
+      })
+    }
+    Await.result(Future.sequence(runs), 1.minute)
+  }
+
   SpinalSimTester { env =>
     import env._
 
